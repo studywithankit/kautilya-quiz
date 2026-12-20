@@ -1,189 +1,155 @@
-"""
-GitHub Actions quiz runner - posts ONE batch for the current slot and exits.
-Handles both channels via environment variables (CHANNEL, TG_CHAT_ID, STATE_FILE, SLOT_MINUTES).
-State is saved to a JSON file which the workflow commits back to the repo.
-
-Environment:
-  TG_TOKEN      (secret)  Telegram bot token
-  TG_CHAT_ID    (secret)  target channel id, e.g. -1005786728837
-  CHANNEL       science or ssc
-  STATE_FILE    quiz_state_science.json / quiz_state_ssc.json
-  SLOT_MINUTES  60 (science) or 30 (ssc)
-  POST_GAP      seconds between polls (default 10)
-  QUIZ_TZ       IANA timezone (default Asia/Kolkata)
-  DRY_RUN       1 = print only, no posting and no state change
-"""
-
+"""One scheduled publication per due channel. All clock calculations use IST."""
 import hashlib
 import json
 import os
 import random
+import subprocess
+import sys
 import time
-from datetime import date, datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
-from zoneinfo import ZoneInfo
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bilingual
+from quiz_bank import QUESTIONS
 
-TOKEN = os.environ["TG_TOKEN"]
-CHAT = os.environ["TG_CHAT_ID"]
-CHANNEL = os.getenv("CHANNEL", "science")
-SLOT_MINUTES = int(os.getenv("SLOT_MINUTES", "60"))
-POST_GAP = int(os.getenv("POST_GAP", "10"))
-TZ = ZoneInfo(os.getenv("QUIZ_TZ", "Asia/Kolkata"))
-DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-API = f"https://api.telegram.org/bot{TOKEN}"
-BANK_FILE = os.path.join(HERE, "quiz_bank_generated.json")
-STATE_FILE = os.path.join(HERE, os.getenv("STATE_FILE", "quiz_state_science.json"))
-
-START_HOUR, END_HOUR, END_MINUTE = 7, 21, 30
-BATCH_SIZE = 20
-REPEAT_DAYS = 30
+IST = timezone(timedelta(hours=5, minutes=30))
+PROFILES = {"science": 60, "ssc": 30}
+ORDER = "English Reasoning Maths StaticGK History Polity Economy Computer Geography Environment Physics Chemistry Biology CurrentAffairs Science".split()
+GAP = 20
 
 
-def api(method, payload=None, retries=6):
-    import requests
-
-    url = f"{API}/{method}"
-    for attempt in range(retries):
-        try:
-            r = requests.post(url, json=payload, timeout=30) if payload else requests.get(url, timeout=30)
-            data = r.json()
-        except Exception as exc:
-            print(f"network error on {method}: {exc}")
-            time.sleep(5 * (attempt + 1))
-            continue
-        if data.get("ok"):
-            return data["result"]
-        desc = data.get("description", "")
-        retry_after = int((data.get("parameters") or {}).get("retry_after", 0) or 0)
-        if "Too Many Requests" in desc or retry_after > 0:
-            wait = max(retry_after, 1) + 5
-            print(f"rate limited, waiting {wait}s (retry {attempt+1}/{retries})")
-            time.sleep(wait)
-            continue
-        raise RuntimeError(f"Telegram error: {desc}")
-    raise RuntimeError("rate-limit retries exhausted")
+def slot(now, step):
+    minute = now.hour * 60 + now.minute
+    if not 420 <= minute < (1290 if step == 60 else 1320):
+        return None
+    return now.replace(minute=now.minute // step * step, second=0, microsecond=0)
 
 
-def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"used": {}, "slots": []}
+def digest(q):
+    return hashlib.sha256(" ".join(q.split()).encode()).hexdigest()[:24]
 
 
-def save_state(state):
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE_FILE)
+def choose(state, tick):
+    day = tick.date()
+    start = state.get("next", 0)
+    used = state["used"]
+    threshold = (day - timedelta(days=30)).isoformat()
+    used = {k:v for k,v in used.items() if v > threshold}
+    remaining = ORDER[start:] + ORDER[:start]
+    if (tick.hour, tick.minute) == (8, 0):
+        remaining = ["CurrentAffairs"] + remaining
+    for subject in remaining:
+        pool = [r for r in QUESTIONS[subject] if digest(r[0]) not in used]
+        if len(pool) >= 20:
+            batch = random.sample(pool, 20)
+            state["used"] = used
+            for row in batch:
+                used[digest(row[0])] = day.isoformat()
+            state["next"] = (ORDER.index(subject) + 1) % len(ORDER)
+            state["slot"] = tick.isoformat()
+            return subject, batch
+    raise RuntimeError("No full batch is eligible within the 30-day rule")
 
 
-def qhash(q):
-    return hashlib.sha1(" ".join(q.split()).encode("utf-8")).hexdigest()[:16]
+def payload(chat, row):
+    return dict(chat_id=chat, options=[o.strip() for o in row[1]],
+                correct_option_id=row[2], is_anonymous=True, type="quiz",
+                allows_multiple_answers=False)
 
 
-def eligible(state, q, today):
-    rec = state["used"].get(qhash(q))
-    if not rec:
-        return True
-    if rec == today:
-        return False
-    return (date.fromisoformat(today) - date.fromisoformat(rec)).days >= REPEAT_DAYS
+class Telegram:
+    def __init__(self):
+        import requests
+        self.http = requests.Session()
+        self.url = "https://api.telegram.org/bot" + os.environ["TG_TOKEN"].strip() + "/"
+
+    def call(self, method, body, log=None):
+        for _ in range(4):
+            try:
+                response = self.http.post(self.url + method, json=body, timeout=30).json()
+            except Exception:
+                # Do not log the request URL or resend an ambiguous poll.
+                raise RuntimeError("Telegram connection failed during " + method) from None
+            if response.get("ok"):
+                return response["result"]
+            code = response.get("error_code")
+            if code != 429:
+                raise RuntimeError(f"Telegram {method} failed ({code})")
+            time.sleep(min(90, response.get("parameters", {}).get("retry_after", 5) + 1))
+        raise RuntimeError("Telegram throttled " + method)
 
 
-def send_text(text):
-    return api("sendMessage", {"chat_id": CHAT, "text": text})
+def reserve(channel, now):
+    tick = slot(now, PROFILES[channel])
+    if tick is None:
+        print(channel, "outside publishing hours")
+        return
+    path = Path("quiz_state_" + channel + ".json")
+    state = json.loads(path.read_text()) if path.exists() else {"used": {}}
+    if state.get("slot", "") >= tick.isoformat():
+        print(channel, "already reserved", tick.isoformat())
+        return
+    chat = os.environ["TG_CHAT_" + channel.upper()].strip()
+    if chat.isdigit():
+        chat = "-100" + chat
+    api = Telegram()
+    details = api.call("getChat", {"chat_id": chat})
+    marker = "science" if channel == "science" else "ssc"
+    if details["type"] != "channel" or marker not in details["title"].lower():
+        raise RuntimeError("Check channel mapping for " + channel)
+    subject, batch = choose(state, tick)
+    for i, row in enumerate(batch, 1):
+        bilingual.prepare(payload(chat, row), row[0], f"[{subject}] Q{i}.")
+    # Persist the slot before delivery. A cancelled run cannot replay the same polls.
+    path.write_text(json.dumps(state, sort_keys=True, indent=1) + "\n")
+    subprocess.run(["git", "add", "--", str(path)], check=True)
+    subprocess.run(["git", "commit", "-qm", f"Reserve {channel} quiz {tick:%Y-%m-%d %H:%M} IST"], check=True)
+    subprocess.run(["git", "push", "origin", "HEAD:main"], check=True)
+    return api, chat, subject, batch, tick
 
 
-def send_poll(subject, num, item):
-    q, opts, ans, exp = item
-    payload = {
-        "chat_id": CHAT,
-        "question": f"[{subject}] Q{num}. {q}"[:300],
-        "options": [str(o)[:100] for o in opts[:4]],
-        "correct_option_id": ans,
-        "is_anonymous": True,
-        "type": "quiz",
-        "allows_multiple_answers": False,
-    }
-    if exp:
-        payload["explanation"] = str(exp)[:200]
-    return api("sendPoll", payload)
+def publish(channel, plan):
+    api, chat, subject, batch, tick = plan
+    print(channel, subject, tick.isoformat(), "posting", len(batch))
+    api.call("sendMessage", {"chat_id":chat, "text":f"आज की प्रश्नोत्तरी / Daily Quiz • {subject}\n{tick:%d %b %Y · %H:%M} IST · 20 प्रश्न / questions"})
+    problems = []
+    for i, row in enumerate(batch, 1):
+        result = bilingual.send_poll(api, payload(chat, row), row[0], f"[{subject}] Q{i}.", log=problems.append)
+        print(channel, i, "published", result["message_id"])
+        if i < len(batch):
+            time.sleep(GAP)
+    nxt = tick + timedelta(minutes=PROFILES[channel])
+    if slot(nxt, PROFILES[channel]) is None:
+        nxt = (tick + timedelta(days=1)).replace(hour=7, minute=0)
+    api.call("sendMessage", {"chat_id":chat, "text":f"प्रश्नोत्तरी पूरी हुई / Quiz complete · {subject}\nअगली प्रश्नोत्तरी / Next quiz · {nxt:%d %b %H:%M} IST"})
+    if problems:
+        raise RuntimeError(f"{len(problems)} explanations failed")
 
 
 def main():
-    now = datetime.now(TZ)
-    today = now.date().isoformat()
-    hour, minute = now.hour, now.minute
-
-    print(f"Runner time: {now:%Y-%m-%d %H:%M:%S %Z} | channel={CHANNEL} slot_minutes={SLOT_MINUTES}")
-
-    if hour < START_HOUR or hour > END_HOUR or (hour == END_HOUR and minute > END_MINUTE):
-        print("Outside quiz window. Nothing to do.")
-        return
-
-    if SLOT_MINUTES == 60:
-        if minute != 0:
-            print("Science channel posts on the hour only. Nothing to do.")
-            return
-        slot = f"{today}_{hour:02d}"
-        idx = hour - START_HOUR
-        subject = "CurrentAffairs" if hour == 8 else None
-    else:
-        half = "00" if minute < 30 else "30"
-        slot = f"{today}_{hour:02d}-{half}"
-        idx = (hour - START_HOUR) * 2 + (0 if half == "00" else 1)
-        subject = "CurrentAffairs" if (hour == 8 and half == "00") else None
-
-    state = load_state()
-    if slot in state["slots"]:
-        print(f"Slot {slot} already completed. Skipping (no duplicate posts).")
-        return
-
-    with open(BANK_FILE, encoding="utf-8") as f:
-        bank = json.load(f)
-    subjects = list(bank.keys())
-    if subject is None:
-        subject = subjects[idx % len(subjects)]
-
-    pool = [q for q in bank[subject] if eligible(state, q[0], today)]
-    if not pool:
-        print(f"No eligible questions for {subject}. Skipping slot.")
-        return
-    picked = random.sample(pool, min(BATCH_SIZE, len(pool)))
-
-    print(f"Slot {slot}: {subject}, {len(picked)} questions")
-
-    if DRY_RUN:
-        for i, item in enumerate(picked, 1):
-            print(f"{i}. {item[0]}")
-        print("DRY RUN - nothing posted, state unchanged.")
-        return
-
-    me = api("getMe")
-    print(f"Connected as @{me.get('username')}")
-
-    send_text(f"QUIZ STARTING - {subject}\n{today} | {slot.split('_')[1]}\n{len(picked)} questions. Answer each one.")
-    for i, item in enumerate(picked, 1):
-        send_poll(subject, i, item)
-        print(f"  posted {i}/{len(picked)}")
-        if i < len(picked):
-            time.sleep(POST_GAP)
-
-    notice = f"NEXT QUIZ NOTICE\nToday's {CHANNEL} quizzes are done for now.\nMore questions tomorrow from {START_HOUR:02d}:00 IST."
-    send_text(notice)
-
-    state["slots"].append(slot)
-    for item in picked:
-        state["used"][qhash(item[0])] = today
-    state["slots"] = state["slots"][-2000:]
-    save_state(state)
-    print("State saved.")
+    now = datetime.now(IST)
+    print("Publishing check", now.isoformat())
+    failed = []
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        jobs = {}
+        for channel in PROFILES:
+            try:
+                plan = reserve(channel, now)
+                if plan:
+                    jobs[channel] = workers.submit(publish, channel, plan)
+            except Exception as exc:
+                print(channel, "setup failed:", exc)
+                failed.append(channel)
+        for channel, job in jobs.items():
+            try:
+                job.result()
+            except Exception as exc:
+                print(channel, "publication failed:", exc)
+                failed.append(channel)
+    if failed:
+        raise SystemExit("Check failed channels: " + ", ".join(failed))
 
 
 if __name__ == "__main__":

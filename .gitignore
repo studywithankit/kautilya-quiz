@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.session*
+*.db
+*.log
+.env*
+config.json
+tg_config.json
+auth.json
+*.lock
+*.tmp
