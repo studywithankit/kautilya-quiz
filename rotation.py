@@ -88,7 +88,7 @@ def blocked_subjects(states, now):
     return blocked
 
 
-def candidates(states, channel, now, tick, feature=False):
+def candidates(states, channel, now, tick, feature=False, count=BATCH):
     state = states[channel]
     other = states["ssc" if channel == "science" else "science"]
     unavailable = blocked_subjects(states, now)
@@ -124,7 +124,7 @@ def candidates(states, channel, now, tick, feature=False):
             keys = [key]
         else:
             eligible = [k for k in pool if k not in seen]
-            if len(eligible) < BATCH:
+            if len(eligible) < count:
                 continue
             random.shuffle(eligible)
             keys, skip = [], set()
@@ -132,17 +132,19 @@ def candidates(states, channel, now, tick, feature=False):
                 if key not in skip:
                     keys.append(key)
                     skip.update(ALIASES.get(key, ()))
-                    if len(keys) == BATCH:
+                    if len(keys) == count:
                         break
-            if len(keys) < BATCH:
+            if len(keys) < count:
                 continue
             credits[subject] -= sum(WEIGHTS.values())
         return subject, keys, credits, own
     return None
 
 
-def reserve(states, channel, now, feature=False, force=False):
+def reserve(states, channel, now, feature=False, force=False, count=BATCH):
     """Called inside a shared compare-and-swap transaction, never while sending."""
+    if count < 1:
+        raise ValueError("A quiz must contain at least one question")
     now = now.astimezone(IST).replace(microsecond=0)
     tick = slot(now, PROFILES[channel])
     state = states[channel]
@@ -160,7 +162,7 @@ def reserve(states, channel, now, feature=False, force=False):
     jobs = state.get("jobs", [])
     if any(active(job, now) for job in jobs):
         return
-    choice = candidates(states, channel, now, tick, feature)
+    choice = candidates(states, channel, now, tick, feature, count)
     if choice is None:
         return  # no subject substitution that breaks the exclusions
     subject, keys, credits, own = choice

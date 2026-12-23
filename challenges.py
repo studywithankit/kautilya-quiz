@@ -24,7 +24,7 @@ SUBJECTS_HI = dict(zip(
 ))
 
 def label(subject, n, total=20):
-    stage = ("🌱 शुरुआत / Warm-up", "🧩 अभ्यास / Practice", "🎯 चुनौती / Challenge", "🏁 अंतिम दौर / Final round")[min(3,(n-1)//5)]
+    stage = ("🌱 शुरुआत / Warm-up", "🧩 अभ्यास / Practice", "🎯 चुनौती / Challenge", "🏁 अंतिम दौर / Final round")[min(3,4*(n-1)//total)]
     if total == 1:
         stage = "🎯 आज की चुनौती / Daily challenge"
     return f"{stage} · {n}/{total}\n{SUBJECTS_HI[subject]} / {subject}"
