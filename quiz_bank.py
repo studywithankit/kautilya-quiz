@@ -76,4 +76,7 @@ try:
 except Exception as _e:
     print("Generated bank merge failed:", _e)
 
+from challenges import FEATURED
+for subject, (_, question, _, options, answer, _, explanation) in FEATURED.items():
+    QUESTIONS[subject].append((question, options, answer, explanation))
 SUBJECTS = list(QUESTIONS.keys())

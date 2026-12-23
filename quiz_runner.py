@@ -1,56 +1,18 @@
-"""One scheduled publication per due channel. All clock calculations use IST."""
-import hashlib
-import json
+"""Coordinated production publisher. All clock calculations use IST."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 import os
-import random
-import subprocess
+from pathlib import Path
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bilingual
-from quiz_bank import QUESTIONS
+from challenges import SUBJECTS_HI, label
+from ledger import transaction
+from rotation import IST, POOL, PROFILES, reserve, finish, slot
 
-IST = timezone(timedelta(hours=5, minutes=30))
-PROFILES = {"science": 60, "ssc": 30}
-ORDER = "English Reasoning Maths StaticGK History Polity Economy Computer Geography Environment Physics Chemistry Biology CurrentAffairs Science".split()
 GAP = 20
-
-
-def slot(now, step):
-    minute = now.hour * 60 + now.minute
-    if not 420 <= minute < (1290 if step == 60 else 1320):
-        return None
-    return now.replace(minute=now.minute // step * step, second=0, microsecond=0)
-
-
-def digest(q):
-    return hashlib.sha256(" ".join(q.split()).encode()).hexdigest()[:24]
-
-
-def choose(state, tick):
-    day = tick.date()
-    start = state.get("next", 0)
-    used = state["used"]
-    threshold = (day - timedelta(days=30)).isoformat()
-    used = {k:v for k,v in used.items() if v > threshold}
-    remaining = ORDER[start:] + ORDER[:start]
-    if (tick.hour, tick.minute) == (8, 0):
-        remaining = ["CurrentAffairs"] + remaining
-    for subject in remaining:
-        pool = [r for r in QUESTIONS[subject] if digest(r[0]) not in used]
-        if len(pool) >= 20:
-            batch = random.sample(pool, 20)
-            state["used"] = used
-            for row in batch:
-                used[digest(row[0])] = day.isoformat()
-            state["next"] = (ORDER.index(subject) + 1) % len(ORDER)
-            state["slot"] = tick.isoformat()
-            return subject, batch
-    raise RuntimeError("No full batch is eligible within the 30-day rule")
 
 
 def payload(chat, row):
@@ -66,11 +28,14 @@ class Telegram:
         self.url = "https://api.telegram.org/bot" + os.environ["TG_TOKEN"].strip() + "/"
 
     def call(self, method, body, log=None):
-        for _ in range(4):
+        for attempt in range(4):
             try:
                 response = self.http.post(self.url + method, json=body, timeout=30).json()
             except Exception:
-                # Do not log the request URL or resend an ambiguous poll.
+                if method in ("getChat","getMe","getChatMember") and attempt < 2:
+                    time.sleep(2)
+                    continue
+                # Never log credentials or resend an ambiguous message.
                 raise RuntimeError("Telegram connection failed during " + method) from None
             if response.get("ok"):
                 return response["result"]
@@ -81,76 +46,111 @@ class Telegram:
         raise RuntimeError("Telegram throttled " + method)
 
 
-def reserve(channel, now):
-    tick = slot(now, PROFILES[channel])
-    if tick is None:
-        print(channel, "outside publishing hours")
-        return
-    path = Path("quiz_state_" + channel + ".json")
-    state = json.loads(path.read_text()) if path.exists() else {"used": {}}
-    if state.get("slot", "") >= tick.isoformat():
-        print(channel, "already reserved", tick.isoformat())
-        return
+def connect(channel):
     chat = os.environ["TG_CHAT_" + channel.upper()].strip()
     if chat.isdigit():
         chat = "-100" + chat
     api = Telegram()
     details = api.call("getChat", {"chat_id": chat})
-    marker = "science" if channel == "science" else "ssc"
-    if details["type"] != "channel" or marker not in details["title"].lower():
+    if details["type"] != "channel" or channel not in details["title"].lower():
         raise RuntimeError("Check channel mapping for " + channel)
-    subject, batch = choose(state, tick)
-    for i, row in enumerate(batch, 1):
-        bilingual.prepare(payload(chat, row), row[0], f"[{subject}] Q{i}.")
-    # Persist the slot before delivery. A cancelled run cannot replay the same polls.
-    path.write_text(json.dumps(state, sort_keys=True, indent=1) + "\n")
-    subprocess.run(["git", "add", "--", str(path)], check=True)
-    subprocess.run(["git", "commit", "-qm", f"Reserve {channel} quiz {tick:%Y-%m-%d %H:%M} IST"], check=True)
-    subprocess.run(["git", "push", "origin", "HEAD:main"], check=True)
-    return api, chat, subject, batch, tick
+    return api, details["id"]
 
 
-def publish(channel, plan):
-    api, chat, subject, batch, tick = plan
-    print(channel, subject, tick.isoformat(), "posting", len(batch))
-    api.call("sendMessage", {"chat_id":chat, "text":f"आज की प्रश्नोत्तरी / Daily Quiz • {subject}\n{tick:%d %b %Y · %H:%M} IST · 20 प्रश्न / questions"})
-    problems = []
-    for i, row in enumerate(batch, 1):
-        result = bilingual.send_poll(api, payload(chat, row), row[0], f"[{subject}] Q{i}.", log=problems.append)
-        print(channel, i, "published", result["message_id"])
-        if i < len(batch):
-            time.sleep(GAP)
-    nxt = tick + timedelta(minutes=PROFILES[channel])
-    if slot(nxt, PROFILES[channel]) is None:
-        nxt = (tick + timedelta(days=1)).replace(hour=7, minute=0)
-    api.call("sendMessage", {"chat_id":chat, "text":f"प्रश्नोत्तरी पूरी हुई / Quiz complete · {subject}\nअगली प्रश्नोत्तरी / Next quiz · {nxt:%d %b %H:%M} IST"})
-    if problems:
-        raise RuntimeError(f"{len(problems)} explanations failed")
+def polls(chat, job):
+    subject = job["subject"]
+    for i, key in enumerate(job["keys"], 1):
+        row = POOL[subject][key]
+        yield payload(chat,row), row[0], label(subject,i,len(job["keys"]))
 
 
-def main():
+def make_plan(states, connections, now, feature=False, force=False):
+    jobs = {}
+    for ch, (_, chat) in connections.items():
+        job = reserve(states, ch, now, feature, force)
+        if job:
+            for params in polls(chat, job):
+                bilingual.prepare(*params)
+            jobs[ch] = job
+    if len({j["subject"] for j in jobs.values()}) != len(jobs):
+        raise RuntimeError("Conflicting reservations")
+    return jobs
+
+
+def publish(channel, connection, job, gap=GAP):
+    api, chat = connection
+    subject = job["subject"]
+    name = SUBJECTS_HI[subject]+" / "+subject
+    tick = datetime.fromisoformat(job["slot"])
+    messages, problems = [], []
+    # Allow enough room for a final in-flight request before the lease expires.
+    deadline = datetime.fromisoformat(job["until"]) - timedelta(minutes=2)
+    print(channel, subject, tick.isoformat(), "posting", len(job["keys"]))
+    try:
+        if not job["feature"]:
+            api.call("sendMessage", {"chat_id":chat, "text":(
+                f"🎯 {name}\nहर सही जवाब पर खुद को 1 अंक दो। 4 दौर हैं, हर दौर में 5 सवाल।\n"
+                f"Give yourself 1 point per correct answer. Play 4 rounds of 5.\n"
+                f"{tick:%d %b %Y · %H:%M} IST · 20 प्रश्न / questions")})
+        for i, params in enumerate(polls(chat,job), 1):
+            if i > 1:
+                time.sleep(gap)
+            if datetime.now(IST) >= deadline:
+                raise RuntimeError("Publication window ended")
+            result = bilingual.send_poll(api,*params,log=problems.append)
+            messages.append(result["message_id"])
+            print(channel,i,"published",result["message_id"],flush=True)
+        if not job["feature"]:
+            nxt = tick + timedelta(minutes=PROFILES[channel])
+            if slot(nxt, PROFILES[channel]) is None:
+                nxt = (tick + timedelta(days=1)).replace(hour=7,minute=0)
+            api.call("sendMessage", {"chat_id":chat, "text":(
+                f"🏁 {name}\n20 में कितने सही हुए? एक मुश्किल सवाल की वजह अपने शब्दों में बताओ, फिर कल उसे दोबारा हल करो।\n"
+                f"What was your score out of 20? Explain one tricky answer in your own words and try it again tomorrow.\n"
+                f"अगली प्रश्नोत्तरी / Next quiz · {nxt:%d %b %H:%M} IST")})
+    except Exception as exc:
+        print(channel,"publication interrupted",type(exc).__name__)
+        problems.append("interrupted")
+    return messages,len(problems)
+
+
+def run(channels=tuple(PROFILES), feature=False, force=False, gap=GAP):
     now = datetime.now(IST)
-    print("Publishing check", now.isoformat())
-    failed = []
+    requested = [ch for ch in channels if feature or force or slot(now, PROFILES[ch])]
+    if not requested:
+        return {}
+    failed, results, connections = [], {}, {}
     with ThreadPoolExecutor(max_workers=2) as workers:
-        jobs = {}
-        for channel in PROFILES:
+        pending = {ch:workers.submit(connect,ch) for ch in requested}
+        for ch, future in pending.items():
             try:
-                plan = reserve(channel, now)
-                if plan:
-                    jobs[channel] = workers.submit(publish, channel, plan)
+                connections[ch] = future.result()
             except Exception as exc:
-                print(channel, "setup failed:", exc)
-                failed.append(channel)
-        for channel, job in jobs.items():
-            try:
-                job.result()
-            except Exception as exc:
-                print(channel, "publication failed:", exc)
-                failed.append(channel)
+                print(ch,"channel verification failed",type(exc).__name__)
+                failed.append(ch)
+        if len({chat for _,chat in connections.values()}) != len(connections):
+            raise RuntimeError("Both channel IDs must be different")
+        if feature and failed:
+            raise RuntimeError("Check channel access before publishing")
+        jobs = transaction("Reserve distinct quiz subjects and questions",
+                           lambda states:make_plan(states,connections,datetime.now(IST),feature,force))
+        for ch in connections:
+            if ch not in jobs:
+                print(ch,"already claimed, busy or no eligible batch")
+        pending = {ch:workers.submit(publish,ch,connections[ch],job,gap) for ch,job in jobs.items()}
+        for ch, future in pending.items():
+            results[ch] = future.result()
+            if results[ch][1]:
+                failed.append(ch)
+    if jobs:
+        def record(states):
+            for ch,job in jobs.items():
+                finish(states,ch,job,*results[ch])
+        transaction("Record Telegram quiz delivery receipts",record)
     if failed:
-        raise SystemExit("Check failed channels: " + ", ".join(failed))
+        raise RuntimeError("Check failed channels: "+", ".join(failed))
+    return jobs
 
 
 if __name__ == "__main__":
-    main()
+    run()
