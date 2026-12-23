@@ -2,13 +2,17 @@
  "feature_v1": "2026-12-23T08:36:37+05:30",
  "jobs": [
   {
+   "errors": 0,
    "feature": true,
    "keys": [
     "a48a023d041e284a99e3b7c9"
    ],
+   "messages": [
+    1578
+   ],
    "slot": "2026-12-23T08:36:37+05:30",
    "started": "2026-12-23T08:36:37+05:30",
-   "status": "reserved",
+   "status": "published",
    "subject": "Physics",
    "until": "2026-12-23T09:01:37+05:30"
   }

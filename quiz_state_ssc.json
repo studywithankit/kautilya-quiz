@@ -2,13 +2,17 @@
  "feature_v1": "2026-12-23T08:36:37+05:30",
  "jobs": [
   {
+   "errors": 0,
    "feature": true,
    "keys": [
     "eb97c7e93981b440e9b567c1"
    ],
+   "messages": [
+    1172
+   ],
    "slot": "2026-12-23T08:36:37+05:30",
    "started": "2026-12-23T08:36:37+05:30",
-   "status": "reserved",
+   "status": "published",
    "subject": "Maths",
    "until": "2026-12-23T09:01:37+05:30"
   }
